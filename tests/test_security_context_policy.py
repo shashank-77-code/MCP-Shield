@@ -428,12 +428,55 @@ def test_repository_normalization_and_url_canonicalization() -> None:
     assert context.resource_boundaries_satisfied
     assert context.resource_targets[0].value == "org/safe-repo"
 
+    github_tool = ToolManifest(
+        operation_type=OperationType.READ,
+        impact_scope=ImpactScope.PROJECT,
+        resource_args=[ResourceArgument(pointer="/owner", kind=ResourceKind.REPO, secondary_pointer="/repo")],
+        auto_allow=True,
+    )
+    github_context = build_security_context(
+        request_id="github-repo-scope",
+        session_id=session.session_id,
+        session=session,
+        discovered=SimpleNamespace(server_id="github", tool_name="get_file_contents"),
+        tool_policy=github_tool,
+        arguments={"owner": "Org", "repo": "Safe-Repo"},
+        authorization=Authorization.AUTHORIZED,
+        manifest=manifest,
+    )
+    assert github_context.resource_boundaries_satisfied
+    assert github_context.resource_targets[0].value == "org/safe-repo"
+    outside_github_context = build_security_context(
+        request_id="github-repo-outside",
+        session_id=session.session_id,
+        session=session,
+        discovered=SimpleNamespace(server_id="github", tool_name="get_file_contents"),
+        tool_policy=github_tool,
+        arguments={"owner": "Org", "repo": "Other-Repo"},
+        authorization=Authorization.AUTHORIZED,
+        manifest=manifest,
+    )
+    assert not outside_github_context.resource_boundaries_satisfied
+    assert "P-001" in _decision(outside_github_context).matched_policy_ids
+
     assert canonicalize_destination("HTTPS://BÜCHER.example.:443") == "https://xn--bcher-kva.example/"
     assert canonicalize_destination("https://[2001:0db8::1]:443/path") == "https://[2001:db8::1]/path"
     with pytest.raises(ValueError):
         canonicalize_destination("https://user:password@example.test/hook")
     with pytest.raises(ValueError):
         canonicalize_destination("https://example.test/hook#fragment")
+
+
+def test_approval_required_github_mutation_enters_authenticated_review() -> None:
+    decision = _decision(_context(
+        server_id="github",
+        tool_name="create_branch",
+        operation_type=OperationType.WRITE,
+        authorization=Authorization.APPROVAL_REQUIRED,
+        auto_allow=False,
+    ))
+    assert decision.verdict == "REVIEW"
+    assert "P-009" in decision.approvable_policy_ids
 
 
 def test_secret_detector_and_external_payload_provenance() -> None:

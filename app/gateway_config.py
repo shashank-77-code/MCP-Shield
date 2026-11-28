@@ -6,7 +6,7 @@ import re
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -108,6 +108,7 @@ def canonicalize_destination(value: str) -> str:
 class ResourceArgument(StrictModel):
     pointer: str = Field(min_length=2, max_length=256)
     kind: ResourceKind
+    secondary_pointer: str | None = Field(default=None, min_length=2, max_length=256)
 
     @field_validator("pointer")
     @classmethod
@@ -115,6 +116,19 @@ class ResourceArgument(StrictModel):
         if not value.startswith("/") or re.search(r"~(?![01])", value):
             raise ValueError("resource argument must be a valid JSON pointer")
         return value
+
+    @field_validator("secondary_pointer")
+    @classmethod
+    def valid_secondary_pointer(cls, value: str | None) -> str | None:
+        if value is not None and (not value.startswith("/") or re.search(r"~(?![01])", value)):
+            raise ValueError("secondary_pointer must be a valid JSON pointer")
+        return value
+
+    @model_validator(mode="after")
+    def secondary_pointer_only_for_repositories(self) -> ResourceArgument:
+        if self.secondary_pointer is not None and self.kind != ResourceKind.REPO:
+            raise ValueError("secondary_pointer is only supported for repository resources")
+        return self
 
 
 class ToolManifest(StrictModel):
@@ -146,8 +160,10 @@ class ToolManifest(StrictModel):
 class ServerManifest(StrictModel):
     transport: Literal["stdio"]
     command: list[str] = Field(min_length=1)
+    protocol_mode: Literal["auto", "legacy"] = "auto"
     cwd: Path | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    pass_environment: list[str] = Field(default_factory=list)
     tools: dict[str, ToolManifest]
 
     @field_validator("command")
@@ -172,6 +188,18 @@ class ServerManifest(StrictModel):
             raise ValueError("gateway credentials cannot be forwarded to downstream processes")
         return value
 
+    @field_validator("pass_environment")
+    @classmethod
+    def valid_pass_environment(cls, values: list[str]) -> list[str]:
+        forbidden = {"SHIELD_CLIENT_TOKEN", "SHIELD_APPROVER_TOKENS"}
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in values):
+            raise ValueError("pass_environment entries must be environment variable names")
+        if any(name.upper() in forbidden for name in values):
+            raise ValueError("gateway credentials cannot be forwarded to downstream processes")
+        if len(set(values)) != len(values):
+            raise ValueError("pass_environment entries must be unique")
+        return values
+
 
 class AuthorizationMatch(StrictModel):
     server: str
@@ -186,6 +214,21 @@ class AuthorizationRule(StrictModel):
 class ApprovalConfig(StrictModel):
     timeout_s: int = Field(default=300, ge=1, le=86_400)
     grant_ttl_s: int = Field(default=60, ge=1, le=3_600)
+
+
+class DeveloperOverrideRule(StrictModel):
+    """Owner-persisted rule: future matching risk blocks still require review."""
+
+    server: str
+    tool: str
+    policy_ids: list[str] = Field(min_length=1)
+
+    @field_validator("policy_ids")
+    @classmethod
+    def only_allow_explicitly_overridable_risks(cls, values: list[str]) -> list[str]:
+        if set(values) - {"P-004"}:
+            raise ValueError("developer overrides may only cover P-004")
+        return sorted(set(values))
 
 
 class SensitivityRule(StrictModel):
@@ -221,7 +264,9 @@ class GatewayManifest(StrictModel):
     policy_version: str = Field(min_length=1, max_length=80)
     allowed_roots: list[Path] = Field(default_factory=list)
     allowed_repos: list[str] = Field(default_factory=list)
+    github_workspaces: list["GitHubWorkspacePolicy"] = Field(default_factory=list)
     approval: ApprovalConfig = Field(default_factory=ApprovalConfig)
+    developer_overrides: list[DeveloperOverrideRule] = Field(default_factory=list)
     initial_session_integrity: Integrity = Integrity.TRUSTED
     block_external_send_when_session_secret: bool = False
     default_sensitivity: Sensitivity = Sensitivity.INTERNAL
@@ -286,7 +331,58 @@ class GatewayManifest(StrictModel):
             for tool_name, tool in server.tools.items():
                 if tool.operation_type == OperationType.EXTERNAL_SEND and not tool.destination_arg:
                     raise ValueError(f"{server_id}.{tool_name} requires destination_arg")
+        configured_tools = {(server_id, tool_name) for server_id, server in self.servers.items() for tool_name in server.tools}
+        if any((rule.server, rule.tool) not in configured_tools for rule in self.developer_overrides):
+            raise ValueError("developer override rule must match a manifest tool")
         return self
+
+
+def canonicalize_github_path(value: str) -> str:
+    """Return a repository-relative canonical path or fail closed.
+
+    GitHub paths are URL-like, never host filesystem paths.  This deliberately
+    rejects backslashes, empty segments, absolute paths, dot segments and NULs;
+    prefix checks are performed only on these canonical segments.
+    """
+    if not isinstance(value, str) or "\\x00" in value or "\\" in value:
+        raise ValueError("GitHub path must be a relative slash-separated path")
+    value = unquote(value)
+    if re.search(r"%2e|%2f|%5c", value, re.IGNORECASE) or "\\x00" in value or "\\" in value:
+        raise ValueError("GitHub path contains ambiguous encoded separators")
+    value = value.strip("/")
+    if not value:
+        return ""
+    parts = value.split("/")
+    if any(not part or part in {".", ".."} for part in parts):
+        raise ValueError("GitHub path contains an invalid segment")
+    return "/".join(parts)
+
+
+class WorkspacePermissions(StrictModel):
+    read: Literal["allow", "deny"] = "allow"
+    create: Literal["approval", "deny"] = "deny"
+    edit: Literal["approval", "deny"] = "deny"
+    delete: Literal["deny"] = "deny"
+    settings: Literal["deny"] = "deny"
+
+
+class GitHubWorkspacePolicy(StrictModel):
+    repository: str
+    paths: list[str] = Field(default_factory=list)
+    permissions: WorkspacePermissions = Field(default_factory=WorkspacePermissions)
+
+    @field_validator("repository")
+    @classmethod
+    def repository_is_normalized(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
+            raise ValueError("workspace repository must use owner/repository form")
+        return value.lower()
+
+    @field_validator("paths")
+    @classmethod
+    def paths_are_canonical(cls, values: list[str]) -> list[str]:
+        normalized = [canonicalize_github_path(value) for value in values]
+        return sorted(set(normalized))
 
 
 def load_manifest(path: Path) -> GatewayManifest:

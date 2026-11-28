@@ -1,0 +1,46 @@
+{
+  "policy_version": "A-1-filesystem-github-test",
+  "allowed_roots": [
+    "C:/Users/shashank/MCP-Shield-Test"
+  ],
+  "allowed_repos": [
+    "shashank-77-code/MCP-Shield"
+  ],
+  "approval": {"timeout_s": 300, "grant_ttl_s": 60},
+  "initial_session_integrity": "TRUSTED",
+  "block_external_send_when_session_secret": false,
+  "destinations": {"approved": [], "restricted": []},
+  "sensitivity_rules": [],
+  "secret_detectors": [],
+  "servers": {
+    "filesystem": {
+      "transport": "stdio",
+      "command": ["cmd", "/c", "npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/Users/shashank/MCP-Shield-Test"],
+      "tools": {
+        "read_text_file": {
+          "operation_type": "READ", "impact_scope": "LOCAL",
+          "resource_args": [{"pointer": "/path", "kind": "PATH"}],
+          "auto_allow": true, "returns_untrusted_content": true,
+          "description": "Read text files inside the dedicated MCP Shield test folder"
+        }
+      }
+    },
+    "github": {
+      "transport": "stdio", "protocol_mode": "legacy",
+      "command": ["docker", "run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "-e", "GITHUB_READ_ONLY=1", "-e", "GITHUB_TOOLS=get_file_contents,get_commit,get_latest_release", "ghcr.io/github/github-mcp-server"],
+      "pass_environment": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+      "tools": {
+        "get_file_contents": {"operation_type": "READ", "impact_scope": "PROJECT", "resource_args": [{"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}], "auto_allow": true, "returns_untrusted_content": true},
+        "get_commit": {"operation_type": "READ", "impact_scope": "PROJECT", "resource_args": [{"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}], "auto_allow": true, "returns_untrusted_content": true},
+        "get_latest_release": {"operation_type": "READ", "impact_scope": "PROJECT", "resource_args": [{"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}], "auto_allow": true, "returns_untrusted_content": true}
+      }
+    }
+  },
+  "authorization": [
+    {"match": {"server": "filesystem", "tool": "read_text_file"}, "result": "AUTHORIZED"},
+    {"match": {"server": "github", "tool": "get_file_contents"}, "result": "AUTHORIZED"},
+    {"match": {"server": "github", "tool": "get_commit"}, "result": "AUTHORIZED"},
+    {"match": {"server": "github", "tool": "get_latest_release"}, "result": "AUTHORIZED"}
+  ],
+  "allowed_origins": [], "request_size_limit_bytes": 1048576, "session_ttl_s": 28800, "audit_limit": 1000
+}

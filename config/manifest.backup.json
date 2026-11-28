@@ -1,0 +1,61 @@
+
+{
+  "policy_version": "A-1-filesystem-test",
+  "allowed_roots": [
+    "C:/Users/shashank/MCP-Shield-Test"
+  ],
+  "allowed_repos": [],
+  "approval": {
+    "timeout_s": 300,
+    "grant_ttl_s": 60
+  },
+  "initial_session_integrity": "TRUSTED",
+  "block_external_send_when_session_secret": false,
+  "destinations": {
+    "approved": [],
+    "restricted": []
+  },
+  "sensitivity_rules": [],
+  "secret_detectors": [],
+  "servers": {
+    "filesystem": {
+      "transport": "stdio",
+      "command": [
+        "cmd",
+        "/c",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:/Users/shashank/MCP-Shield-Test"
+      ],
+      "tools": {
+        "read_text_file": {
+          "operation_type": "READ",
+          "impact_scope": "LOCAL",
+          "resource_args": [
+            {
+              "pointer": "/path",
+              "kind": "PATH"
+            }
+          ],
+          "auto_allow": true,
+          "returns_untrusted_content": true,
+          "description": "Read text files inside the dedicated MCP Shield test folder"
+        }
+      }
+    }
+  },
+  "authorization": [
+    {
+      "match": {
+        "server": "filesystem",
+        "tool": "read_text_file"
+      },
+      "result": "AUTHORIZED"
+    }
+  ],
+  "allowed_origins": [],
+  "request_size_limit_bytes": 1048576,
+  "session_ttl_s": 28800,
+  "audit_limit": 1000
+}

@@ -37,9 +37,14 @@ class DownstreamConnectionManager:
         self._stack: AsyncExitStack | None = None
 
     @classmethod
-    def _child_environment(cls, configured: dict[str, str]) -> dict[str, str]:
+    def _child_environment(cls, configured: dict[str, str], pass_environment: list[str] | None = None) -> dict[str, str]:
         values = {name: value for name, value in os.environ.items() if name.upper() in cls._safe_environment}
         values.update(configured)
+        for name in pass_environment or []:
+            value = os.environ.get(name)
+            if not value:
+                raise ValueError(f"required downstream environment variable {name} is not configured")
+            values[name] = value
         values.pop("SHIELD_CLIENT_TOKEN", None)
         values.pop("SHIELD_APPROVER_TOKENS", None)
         return values
@@ -56,9 +61,14 @@ class DownstreamConnectionManager:
                     command=server.command[0],
                     args=[*server.command[1:]],
                     cwd=server.cwd,
-                    env=self._child_environment(server.env),
+                    env=self._child_environment(server.env, server.pass_environment),
                 )
-                client = Client(parameters, read_timeout_seconds=20)
+                # GitHub's stateful stdio server must use protocol_mode="legacy".
+                # The Python SDK's auto mode probes server/discover before it
+                # falls back to initialize; that probe can leave this server in
+                # an incompatible state and trigger its duplicate-initialize
+                # rejection. Other downstreams retain the manifest default.
+                client = Client(parameters, mode=server.protocol_mode, read_timeout_seconds=20)
                 # Keep each SDK transport's async context in one task for both enter
                 # and exit; AnyIO's stdio task groups are task-affine.
                 connected = await stack.enter_async_context(client)

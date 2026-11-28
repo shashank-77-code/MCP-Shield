@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import jsonschema
@@ -21,6 +22,7 @@ from mcp.server.lowlevel.server import Server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
 from .approvals import (
+    ApprovalKind,
     ApprovalConflict,
     ApprovalNotFound,
     ApprovalResolution,
@@ -29,6 +31,7 @@ from .approvals import (
     ApprovalUnavailable,
     GrantBinding,
     InMemoryApprovalStore,
+    OverrideScope,
     public_pending_view,
 )
 from .downstream import DiscoveredTool, DownstreamConnectionManager, merge_session_field
@@ -38,16 +41,19 @@ from .gateway_config import (
     GatewayManifest,
     Integrity,
     OperationType,
+    ResourceKind,
     Sensitivity,
     load_approver_tokens,
     load_manifest,
 )
 from .jcs import fingerprint as jcs_fingerprint
-from .policy_engine import PolicyConfig, PolicyOutcome, evaluate
+from .policy_engine import PolicyConfig, PolicyOutcome, PolicyReason, evaluate
 from .security_context import SecurityContext, build_security_context, content_hash_from_result
+from .workspaces import WorkspacePolicyStore
 
 _client_principal: contextvars.ContextVar[str | None] = contextvars.ContextVar("shield_client_principal", default=None)
 ProgressCallback = Callable[[float, float | None, str | None], Awaitable[None]]
+OVERRIDABLE_BLOCK_POLICY_IDS = frozenset({"P-004"})
 
 
 def token_fingerprint(token: str) -> str:
@@ -85,19 +91,43 @@ class ApplicationSession:
     integrity: Integrity = Integrity.TRUSTED
     confidentiality: Sensitivity = Sensitivity.PUBLIC
     resources: list[ReadResource] = field(default_factory=list)
+    overrides: list["SessionOverride"] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class AuditRequestMetadata:
+    operation_type: str | None
+    resource_paths: list[str]
+    client_id: str | None
+    started_at: float
+
+
+@dataclass(frozen=True)
+class SessionOverride:
+    server_id: str
+    tool_name: str
+    arguments_fingerprint: str
+    policy_version: str
+    policy_ids: frozenset[str]
+    expires_at: datetime
+    expires_monotonic: float
+    approver_id: str
 
 
 class GatewayRuntime:
     def __init__(self, server: Server) -> None:
         self.server = server
         self.manifest: GatewayManifest | None = None
+        self.manifest_path: Path | None = None
+        self.workspace_store: WorkspacePolicyStore | None = None
         self.downstream = DownstreamConnectionManager()
         self.sessions: dict[str, ApplicationSession] = {}
         self.client_token: str | None = None
         self.approver_tokens: dict[str, str] = {}
         self.approval_store: ApprovalStore = InMemoryApprovalStore()
         self._session_lock = asyncio.Lock()
+        self._audit_requests: dict[str, AuditRequestMetadata] = {}
 
     @property
     def configured(self) -> bool:
@@ -111,17 +141,40 @@ class GatewayRuntime:
         if len(client_token) < 24:
             raise ValueError("SHIELD_CLIENT_TOKEN must be configured with at least 24 characters")
         approvers = load_approver_tokens(os.environ.get("SHIELD_APPROVER_TOKENS"))
+        workspace_store = WorkspacePolicyStore(manifest_path)
+        manifest = workspace_store.apply(manifest)
         await self.downstream.start(manifest)
         self.manifest = manifest
+        self.manifest_path = manifest_path
+        self.workspace_store = workspace_store
         self.client_token = client_token
         self.approver_tokens = approvers
 
     async def stop(self) -> None:
         self.sessions.clear()
         self.manifest = None
+        self.manifest_path = None
+        self.workspace_store = None
         self.client_token = None
         self.approver_tokens.clear()
+        self._audit_requests.clear()
         await self.downstream.stop()
+
+    async def activate_workspaces(self, workspaces: list[Any], *, actor_id: str) -> dict[str, Any]:
+        """Activate validated workspace policies without overwriting the manifest."""
+        if self.manifest is None or self.workspace_store is None:
+            raise ValueError("gateway is not configured")
+        self.manifest = self.workspace_store.activate(self.manifest, workspaces, actor_id=actor_id)
+        return {"workspaces": [item.model_dump(mode="json") for item in self.manifest.github_workspaces]}
+
+    async def rollback_workspaces(self, *, actor_id: str) -> dict[str, Any]:
+        if self.manifest is None or self.workspace_store is None:
+            raise ValueError("gateway is not configured")
+        self.manifest = self.workspace_store.rollback(self.manifest, actor_id=actor_id)
+        return {"workspaces": [item.model_dump(mode="json") for item in self.manifest.github_workspaces]}
+
+    def workspace_history(self) -> list[dict[str, Any]]:
+        return self.workspace_store.history() if self.workspace_store is not None else []
 
     def check_client_token(self, token: str | None) -> bool:
         expected = self.client_token
@@ -154,6 +207,7 @@ class GatewayRuntime:
         approved: bool,
         approver_id: str,
         reason: str,
+        scope: OverrideScope = OverrideScope.ONCE,
     ) -> dict[str, Any]:
         manifest = self.manifest
         if not self.approver_tokens or manifest is None:
@@ -165,17 +219,27 @@ class GatewayRuntime:
             approver_id=approver_id,
             reason=reason,
             grant_ttl_s=manifest.approval.grant_ttl_s,
+            scope=scope,
         )
         discovered = self.downstream.tools.get(f"{pending.server_id}__{pending.tool_name}")
         await self._audit(
-            GatewayEventType.APPROVAL_GRANTED if approved else GatewayEventType.APPROVAL_REJECTED,
+            (
+                GatewayEventType.OVERRIDE_APPROVED if pending.kind == ApprovalKind.OVERRIDE and approved
+                else GatewayEventType.OVERRIDE_DENIED if pending.kind == ApprovalKind.OVERRIDE
+                else GatewayEventType.APPROVAL_GRANTED if approved else GatewayEventType.APPROVAL_REJECTED
+            ),
             request_id,
             pending.session_id,
             discovered,
             pending.arguments_fingerprint,
-            decision="REVIEW_APPROVED" if approved else "REVIEW_REJECTED",
+            decision=(
+                "OVERRIDE_SESSION" if scope == OverrideScope.SESSION and approved and pending.kind == ApprovalKind.OVERRIDE
+                else "OVERRIDE_ONCE" if approved and pending.kind == ApprovalKind.OVERRIDE
+                else "OVERRIDE_DENIED" if pending.kind == ApprovalKind.OVERRIDE
+                else "REVIEW_APPROVED" if approved else "REVIEW_REJECTED"
+            ),
             matched=list(pending.matched_policy_ids),
-            evidence=["approver reason fingerprint recorded"],
+            evidence=["approver reason fingerprint recorded", f"scope={scope.value.lower()}"],
             forwarding_status="NOT_FORWARDED",
             actor_id=approver_id,
         )
@@ -185,6 +249,48 @@ class GatewayRuntime:
             "request": public_pending_view(updated),
             "grant_issued": grant is not None,
         }
+
+    async def update_override_policy(self, request_id: str, *, approver_id: str, reason: str) -> dict[str, Any]:
+        """Persist a narrow owner rule that changes only future P-004 blocks to REVIEW."""
+        manifest_path = self.manifest_path
+        pending = await self.approval_store.get_pending(request_id)
+        if (
+            manifest_path is None
+            or pending.kind != ApprovalKind.OVERRIDE
+            or set(pending.matched_policy_ids) - OVERRIDABLE_BLOCK_POLICY_IDS
+        ):
+            raise ApprovalConflict("this blocked request cannot update policy")
+        try:
+            with manifest_path.open("r", encoding="utf-8") as stream:
+                raw = json.load(stream)
+            rules = raw.setdefault("developer_overrides", [])
+            rule = {"server": pending.server_id, "tool": pending.tool_name, "policy_ids": sorted(pending.matched_policy_ids)}
+            if rule not in rules:
+                rules.append(rule)
+                replacement = manifest_path.with_suffix(manifest_path.suffix + ".new")
+                with replacement.open("w", encoding="utf-8", newline="\n") as stream:
+                    json.dump(raw, stream, indent=2, sort_keys=True)
+                    stream.write("\n")
+                os.replace(replacement, manifest_path)
+            self.manifest = load_manifest(manifest_path)
+        except Exception as exc:
+            raise ApprovalUnavailable("policy update could not be saved") from exc
+        if not await self.approval_store.mark_policy_updated(request_id):
+            raise ApprovalConflict("approval request is no longer pending")
+        discovered = self.downstream.tools.get(f"{pending.server_id}__{pending.tool_name}")
+        await self._audit(
+            GatewayEventType.POLICY_UPDATED,
+            request_id,
+            pending.session_id,
+            discovered,
+            pending.arguments_fingerprint,
+            decision="POLICY_UPDATED",
+            actor_id=approver_id,
+            matched=list(pending.matched_policy_ids),
+            evidence=["owner changed future matching requests to require review", "reason fingerprint recorded"],
+            forwarding_status="NOT_FORWARDED",
+        )
+        return {"ok": True, "policy_updated": True, "request": public_pending_view(await self.approval_store.get_pending(request_id))}
 
     async def create_session(self) -> dict[str, Any]:
         owner = current_client_principal()
@@ -333,6 +439,7 @@ class GatewayRuntime:
         discovered = self.downstream.tools.get(name)
         if discovered is None:
             request_id = uuid4().hex
+            self._begin_audit_request(request_id, operation_type="UNKNOWN", resource_paths=[])
             try:
                 argument_fingerprint = jcs_fingerprint(arguments)
             except (TypeError, ValueError, OverflowError):
@@ -349,6 +456,11 @@ class GatewayRuntime:
             jsonschema.validate(arguments, schema)
         except Exception:
             request_id = uuid4().hex
+            self._begin_audit_request(
+                request_id,
+                operation_type=self._tool_policy(discovered).operation_type.value,
+                resource_paths=self._sanitize_resource_paths(self._tool_policy(discovered), arguments),
+            )
             try:
                 argument_fingerprint = jcs_fingerprint(arguments)
             except (TypeError, ValueError, OverflowError):
@@ -391,11 +503,17 @@ class GatewayRuntime:
     ) -> CallToolResult:
         manifest = self.manifest
         request_id = uuid4().hex
+        self._begin_audit_request(
+            request_id,
+            operation_type=tool_policy.operation_type.value,
+            resource_paths=self._sanitize_resource_paths(tool_policy, arguments),
+        )
         try:
             argument_fingerprint = jcs_fingerprint(arguments)
         except (TypeError, ValueError, OverflowError):
             argument_fingerprint = ""
         if manifest is None:
+            self._audit_requests.pop(request_id, None)
             return self._error_result("MCP Shield is not configured.")
 
         session = await self._get_session(session_id)
@@ -429,6 +547,7 @@ class GatewayRuntime:
                 decision = evaluate(context, PolicyConfig(
                     block_external_send_when_session_secret=manifest.block_external_send_when_session_secret,
                 ))
+                decision = self._apply_owner_policy_update(discovered, decision, manifest)
             except Exception:
                 await self._decision(request_id, session_id, discovered, argument_fingerprint, "BLOCK", ["POLICY_ERROR"], ["security context construction failed closed"])
                 await self._terminate(request_id, session_id, discovered, argument_fingerprint, "REJECTED")
@@ -444,13 +563,43 @@ class GatewayRuntime:
                 list(decision.matched_policy_ids),
                 reason_codes,
             )
-            if decision.verdict == PolicyOutcome.BLOCK:
-                await self._terminate(request_id, session_id, discovered, argument_fingerprint, "REJECTED")
-                return self._error_result("Request blocked by MCP Shield.")
             forwarded_arguments = arguments
             forwarding_decision = PolicyOutcome.ALLOW
             forwarding_policy_ids = list(decision.matched_policy_ids)
-            if decision.verdict == PolicyOutcome.REVIEW:
+            if decision.verdict == PolicyOutcome.BLOCK:
+                session_override = self._session_override_for(
+                    session, discovered, argument_fingerprint, manifest.policy_version, frozenset(decision.matched_policy_ids),
+                )
+                if session_override is not None:
+                    await self._audit(
+                        GatewayEventType.OVERRIDE_APPROVED, request_id, session_id, discovered, argument_fingerprint,
+                        decision="OVERRIDE_SESSION", actor_id=session_override.approver_id,
+                        matched=list(decision.matched_policy_ids), evidence=["session-scoped risk override"],
+                        forwarding_status="NOT_FORWARDED",
+                    )
+                    forwarding_decision = "OVERRIDE_SESSION"
+                elif self._is_overridable_block(decision):
+                    reviewed = await self._hold_and_revalidate(
+                        session=session,
+                        original_context=context,
+                        original_decision=decision,
+                        discovered=discovered,
+                        arguments=arguments,
+                        request_id=request_id,
+                        argument_fingerprint=argument_fingerprint,
+                        progress_callback=progress_callback,
+                        approval_kind=ApprovalKind.OVERRIDE,
+                        required_verdict=PolicyOutcome.BLOCK,
+                    )
+                    if reviewed is None:
+                        return self._error_result("Request was not approved for risk override by MCP Shield.")
+                    context, forwarded_arguments, decision = reviewed
+                    forwarding_decision = "OVERRIDE_APPROVED"
+                    forwarding_policy_ids = list(decision.matched_policy_ids)
+                else:
+                    await self._terminate(request_id, session_id, discovered, argument_fingerprint, "REJECTED")
+                    return self._error_result("Request blocked by MCP Shield.")
+            elif decision.verdict == PolicyOutcome.REVIEW:
                 reviewed = await self._hold_and_revalidate(
                     session=session,
                     original_context=context,
@@ -460,6 +609,8 @@ class GatewayRuntime:
                     request_id=request_id,
                     argument_fingerprint=argument_fingerprint,
                     progress_callback=progress_callback,
+                    approval_kind=ApprovalKind.REVIEW,
+                    required_verdict=PolicyOutcome.REVIEW,
                 )
                 if reviewed is None:
                     return self._error_result("Request was not approved for forwarding by MCP Shield.")
@@ -513,6 +664,8 @@ class GatewayRuntime:
         request_id: str,
         argument_fingerprint: str,
         progress_callback: ProgressCallback | None,
+        approval_kind: ApprovalKind,
+        required_verdict: str,
     ) -> tuple[SecurityContext, dict[str, Any], Any] | None:
         manifest_at_request = self.manifest
         if manifest_at_request is None or not self.approver_tokens:
@@ -529,9 +682,14 @@ class GatewayRuntime:
                 original_arguments=arguments,
                 policy_version=manifest_at_request.policy_version,
                 matched_policy_ids=tuple(original_decision.matched_policy_ids),
-                approvable_policy_ids=frozenset(original_decision.approvable_policy_ids),
+                approvable_policy_ids=(
+                    frozenset(original_decision.approvable_policy_ids)
+                    if approval_kind == ApprovalKind.REVIEW
+                    else frozenset(original_decision.matched_policy_ids)
+                ),
                 redacted_evidence=tuple(reason.code for reason in original_decision.reasons),
                 timeout_s=manifest_at_request.approval.timeout_s,
+                kind=approval_kind,
             )
         except asyncio.CancelledError:
             await self._terminate(request_id, session.session_id, discovered, argument_fingerprint, "CANCELLED")
@@ -542,12 +700,12 @@ class GatewayRuntime:
 
         try:
             await self._audit(
-                GatewayEventType.APPROVAL_REQUESTED,
+                GatewayEventType.OVERRIDE_REQUESTED if approval_kind == ApprovalKind.OVERRIDE else GatewayEventType.APPROVAL_REQUESTED,
                 request_id,
                 session.session_id,
                 discovered,
                 argument_fingerprint,
-                decision="REVIEW",
+                decision="BLOCK" if approval_kind == ApprovalKind.OVERRIDE else "REVIEW",
                 matched=list(original_decision.matched_policy_ids),
                 evidence=[reason.code for reason in original_decision.reasons],
                 forwarding_status="HELD",
@@ -567,7 +725,7 @@ class GatewayRuntime:
             return None
         try:
             if progress_callback is not None:
-                await progress_callback(0, 1, "Waiting for authenticated approval.")
+                await progress_callback(0, 1, "Waiting for authenticated risk override." if approval_kind == ApprovalKind.OVERRIDE else "Waiting for authenticated approval.")
             resolution: ApprovalResolution = await asyncio.wait_for(
                 asyncio.shield(pending.resolution),
                 timeout=manifest_at_request.approval.timeout_s,
@@ -579,12 +737,12 @@ class GatewayRuntime:
                 expired = False
             if expired:
                 await self._audit(
-                    GatewayEventType.APPROVAL_EXPIRED,
+                    GatewayEventType.OVERRIDE_EXPIRED if approval_kind == ApprovalKind.OVERRIDE else GatewayEventType.APPROVAL_EXPIRED,
                     request_id,
                     session.session_id,
                     discovered,
                     argument_fingerprint,
-                    decision="REVIEW_EXPIRED",
+                    decision="OVERRIDE_EXPIRED" if approval_kind == ApprovalKind.OVERRIDE else "REVIEW_EXPIRED",
                     matched=list(original_decision.matched_policy_ids),
                     forwarding_status="NOT_FORWARDED",
                 )
@@ -616,26 +774,40 @@ class GatewayRuntime:
         if resolution.status != ApprovalStatus.APPROVED or resolution.grant_id is None:
             if resolution.status == ApprovalStatus.EXPIRED:
                 await self._audit(
-                    GatewayEventType.APPROVAL_EXPIRED,
+                GatewayEventType.OVERRIDE_EXPIRED if approval_kind == ApprovalKind.OVERRIDE else GatewayEventType.APPROVAL_EXPIRED,
                     request_id,
                     session.session_id,
                     discovered,
                     argument_fingerprint,
-                    decision="REVIEW_EXPIRED",
+                decision="OVERRIDE_EXPIRED" if approval_kind == ApprovalKind.OVERRIDE else "REVIEW_EXPIRED",
                     matched=list(original_decision.matched_policy_ids),
                     forwarding_status="NOT_FORWARDED",
                 )
                 terminal_status = "TIMED_OUT"
             elif resolution.status == ApprovalStatus.CANCELLED:
                 terminal_status = "CANCELLED"
+            elif resolution.status == ApprovalStatus.POLICY_UPDATED:
+                terminal_status = "POLICY_UPDATED"
             else:
                 terminal_status = "REJECTED"
+            if approval_kind == ApprovalKind.OVERRIDE and resolution.status not in {ApprovalStatus.EXPIRED, ApprovalStatus.POLICY_UPDATED}:
+                await self._audit(
+                    GatewayEventType.OVERRIDE_DENIED,
+                    request_id,
+                    session.session_id,
+                    discovered,
+                    argument_fingerprint,
+                    decision="OVERRIDE_DENIED",
+                    matched=list(original_decision.matched_policy_ids),
+                    evidence=["owner kept the policy block in force"],
+                    forwarding_status="NOT_FORWARDED",
+                )
             await self._terminate(request_id, session.session_id, discovered, argument_fingerprint, terminal_status)
             return None
 
         try:
             if progress_callback is not None:
-                await progress_callback(1, 1, "Approval received; revalidating the request.")
+                await progress_callback(1, 1, "Risk override received; revalidating the request." if approval_kind == ApprovalKind.OVERRIDE else "Approval received; revalidating the request.")
             grant = await self.approval_store.get_grant(resolution.grant_id)
             # Re-validate the current in-memory security configuration and route.
             manifest = GatewayManifest.model_validate(self.manifest.model_dump()) if self.manifest is not None else None
@@ -667,6 +839,7 @@ class GatewayRuntime:
             decision = evaluate(context, PolicyConfig(
                 block_external_send_when_session_secret=manifest.block_external_send_when_session_secret,
             ))
+            decision = self._apply_owner_policy_update(current_discovered, decision, manifest)
             await self._audit(
                 GatewayEventType.REVALIDATION,
                 request_id,
@@ -680,7 +853,7 @@ class GatewayRuntime:
             )
             new_policy_ids = frozenset(decision.matched_policy_ids)
             if (
-                decision.verdict != PolicyOutcome.REVIEW
+                decision.verdict != required_verdict
                 or not new_policy_ids
                 or not new_policy_ids.issubset(grant.binding.approvable_policy_ids)
             ):
@@ -706,6 +879,30 @@ class GatewayRuntime:
                 await self.approval_store.revoke(grant.grant_id)
                 await self._terminate(request_id, session.session_id, current_discovered, current_fingerprint, "INVALID_GRANT")
                 return None
+            if approval_kind == ApprovalKind.OVERRIDE:
+                await self._audit(
+                    GatewayEventType.OVERRIDE_APPROVED,
+                    request_id,
+                    session.session_id,
+                    current_discovered,
+                    current_fingerprint,
+                    decision="OVERRIDE_SESSION" if grant.scope == OverrideScope.SESSION else "OVERRIDE_ONCE",
+                    actor_id=grant.approver_id,
+                    matched=list(decision.matched_policy_ids),
+                    evidence=["owner accepted the recorded risk"],
+                    forwarding_status="NOT_FORWARDED",
+                )
+                if grant.scope == OverrideScope.SESSION:
+                    session.overrides.append(SessionOverride(
+                        server_id=current_discovered.server_id,
+                        tool_name=current_discovered.tool_name,
+                        arguments_fingerprint=current_fingerprint,
+                        policy_version=manifest.policy_version,
+                        policy_ids=frozenset(decision.matched_policy_ids),
+                        expires_at=grant.expires_at,
+                        expires_monotonic=grant.expires_monotonic,
+                        approver_id=grant.approver_id,
+                    ))
             return context, pending.original_arguments, decision
         except asyncio.CancelledError:
             try:
@@ -721,6 +918,51 @@ class GatewayRuntime:
                 pass
             await self._terminate(request_id, session.session_id, discovered, argument_fingerprint, "REVALIDATION_ERROR")
             return None
+
+    @staticmethod
+    def _is_overridable_block(decision: Any) -> bool:
+        """Only a deliberately small risk class can enter the override workflow."""
+        policy_ids = frozenset(decision.matched_policy_ids)
+        return bool(policy_ids) and policy_ids.issubset(OVERRIDABLE_BLOCK_POLICY_IDS)
+
+    @staticmethod
+    def _apply_owner_policy_update(discovered: DiscoveredTool, decision: Any, manifest: GatewayManifest) -> Any:
+        """A persisted owner update can require REVIEW; it can never create an ALLOW."""
+        policy_ids = frozenset(decision.matched_policy_ids)
+        if decision.verdict != PolicyOutcome.BLOCK or not policy_ids or not policy_ids.issubset(OVERRIDABLE_BLOCK_POLICY_IDS):
+            return decision
+        for rule in manifest.developer_overrides:
+            if rule.server == discovered.server_id and rule.tool == discovered.tool_name and policy_ids.issubset(rule.policy_ids):
+                return decision.model_copy(update={
+                    "verdict": PolicyOutcome.REVIEW,
+                    "approvable_policy_ids": tuple(sorted(policy_ids)),
+                    "reasons": (*decision.reasons, PolicyReason(
+                        code="OWNER_POLICY_OVERRIDE",
+                        message="Owner policy requires authenticated review before this eligible risk can proceed.",
+                    )),
+                })
+        return decision
+
+    @staticmethod
+    def _session_override_for(
+        session: ApplicationSession,
+        discovered: DiscoveredTool,
+        arguments_fingerprint: str,
+        policy_version: str,
+        policy_ids: frozenset[str],
+    ) -> SessionOverride | None:
+        now = time.monotonic()
+        session.overrides[:] = [grant for grant in session.overrides if grant.expires_monotonic > now]
+        for grant in session.overrides:
+            if (
+                grant.server_id == discovered.server_id
+                and grant.tool_name == discovered.tool_name
+                and hmac.compare_digest(grant.arguments_fingerprint, arguments_fingerprint)
+                and grant.policy_version == policy_version
+                and grant.policy_ids == policy_ids
+            ):
+                return grant
+        return None
 
     @staticmethod
     def _update_session_ledger(
@@ -772,6 +1014,55 @@ class GatewayRuntime:
                 return "path resource cannot be safely resolved"
         return None
 
+    def _sanitize_resource_paths(self, tool_policy: Any, arguments: dict[str, Any]) -> list[str]:
+        """Record only stable, non-secret resource identifiers for audit display."""
+        manifest = self.manifest
+        if manifest is None:
+            return []
+        resources: list[str] = []
+        for mapping in tool_policy.resource_args:
+            value: Any = arguments
+            for part in mapping.pointer[1:].split("/"):
+                key = part.replace("~1", "/").replace("~0", "~")
+                if not isinstance(value, dict) or key not in value:
+                    value = None
+                    break
+                value = value[key]
+            if not isinstance(value, str) or not value:
+                continue
+            if mapping.kind == ResourceKind.PATH:
+                try:
+                    resolved = Path(value).expanduser().resolve(strict=False)
+                    root = next((root for root in manifest.allowed_roots if resolved.is_relative_to(root.expanduser().resolve(strict=False))), None)
+                    resources.append(
+                        f"<allowed-root>/{resolved.relative_to(root.expanduser().resolve(strict=False)).as_posix()}"
+                        if root is not None else "<outside-allowed-root>"
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    resources.append("<unresolvable-path>")
+            elif mapping.kind == ResourceKind.URL:
+                try:
+                    resources.append(f"<url-host>/{urlsplit(value).hostname or 'invalid'}")
+                except ValueError:
+                    resources.append("<invalid-url>")
+            else:
+                resources.append("<repository>")
+        return resources
+
+    def _begin_audit_request(
+        self,
+        request_id: str,
+        *,
+        operation_type: str | None,
+        resource_paths: list[str],
+    ) -> None:
+        self._audit_requests[request_id] = AuditRequestMetadata(
+            operation_type=operation_type,
+            resource_paths=resource_paths,
+            client_id=current_client_principal(),
+            started_at=time.perf_counter(),
+        )
+
     async def _audit(
         self,
         event_type: GatewayEventType,
@@ -786,8 +1077,11 @@ class GatewayRuntime:
         evidence: list[str] | None = None,
         forwarding_status: str = "NOT_FORWARDED",
         downstream_status: str | None = None,
+        execution_status: str | None = None,
     ) -> None:
         manifest = self.manifest
+        metadata = self._audit_requests.get(request_id)
+        duration_ms = round((time.perf_counter() - metadata.started_at) * 1000, 2) if metadata else None
         await gateway_audit.append(GatewayAuditEvent(
             event_type=event_type,
             request_id=request_id,
@@ -802,7 +1096,30 @@ class GatewayRuntime:
             redacted_evidence=evidence or [],
             forwarding_status=forwarding_status,
             downstream_status=downstream_status,
+            operation_type=metadata.operation_type if metadata else None,
+            resource_paths=metadata.resource_paths if metadata else [],
+            execution_status=execution_status or self._execution_status(event_type, forwarding_status, downstream_status),
+            duration_ms=duration_ms,
+            client_id=metadata.client_id if metadata else current_client_principal(),
         ), limit=manifest.audit_limit if manifest else 1_000)
+        if event_type in {GatewayEventType.REQUEST_TERMINATED, GatewayEventType.DOWNSTREAM_RESPONSE}:
+            self._audit_requests.pop(request_id, None)
+
+    @staticmethod
+    def _execution_status(
+        event_type: GatewayEventType,
+        forwarding_status: str,
+        downstream_status: str | None,
+    ) -> str:
+        if event_type == GatewayEventType.FORWARDED:
+            return "STARTED"
+        if event_type == GatewayEventType.DOWNSTREAM_RESPONSE:
+            return "SUCCEEDED"
+        if event_type == GatewayEventType.DOWNSTREAM_ERROR:
+            return "FAILED"
+        if event_type == GatewayEventType.REQUEST_TERMINATED:
+            return forwarding_status
+        return "NOT_STARTED"
 
     async def _decision(
         self,
@@ -829,7 +1146,8 @@ class GatewayRuntime:
         forwarding_status: str = "NOT_FORWARDED",
     ) -> None:
         await self._audit(GatewayEventType.REQUEST_TERMINATED, request_id, session_id, discovered, fingerprint,
-                          decision=status, forwarding_status=status if forwarding_status == "NOT_FORWARDED" else forwarding_status)
+                          decision=status, forwarding_status=status if forwarding_status == "NOT_FORWARDED" else forwarding_status,
+                          execution_status=status)
 
 
 runtime: GatewayRuntime | None = None

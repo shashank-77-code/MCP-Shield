@@ -19,6 +19,17 @@ class ApprovalStatus(str, Enum):
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+    POLICY_UPDATED = "POLICY_UPDATED"
+
+
+class ApprovalKind(str, Enum):
+    REVIEW = "REVIEW"
+    OVERRIDE = "OVERRIDE"
+
+
+class OverrideScope(str, Enum):
+    ONCE = "ONCE"
+    SESSION = "SESSION"
 
 
 class ApprovalError(Exception):
@@ -56,6 +67,7 @@ class ApprovalGrant:
     expires_monotonic: float
     approver_id: str
     reason_fingerprint: str
+    scope: OverrideScope = OverrideScope.ONCE
     status: str = "ACTIVE"
 
 
@@ -86,6 +98,7 @@ class PendingApproval:
     approver_id: str | None = None
     reason_fingerprint: str | None = None
     grant_id: str | None = None
+    kind: ApprovalKind = ApprovalKind.REVIEW
 
 
 class ApprovalStore(ABC):
@@ -106,6 +119,7 @@ class ApprovalStore(ABC):
         approvable_policy_ids: frozenset[str],
         redacted_evidence: tuple[str, ...],
         timeout_s: int,
+        kind: ApprovalKind = ApprovalKind.REVIEW,
     ) -> PendingApproval: ...
 
     @abstractmethod
@@ -126,6 +140,7 @@ class ApprovalStore(ABC):
         approver_id: str,
         reason: str,
         grant_ttl_s: int,
+        scope: OverrideScope = OverrideScope.ONCE,
     ) -> ApprovalGrant | None: ...
 
     @abstractmethod
@@ -133,6 +148,9 @@ class ApprovalStore(ABC):
 
     @abstractmethod
     async def cancel(self, request_id: str) -> bool: ...
+
+    @abstractmethod
+    async def mark_policy_updated(self, request_id: str) -> bool: ...
 
     @abstractmethod
     async def consume(
@@ -170,6 +188,7 @@ class InMemoryApprovalStore(ApprovalStore):
         approvable_policy_ids: frozenset[str],
         redacted_evidence: tuple[str, ...],
         timeout_s: int,
+        kind: ApprovalKind = ApprovalKind.REVIEW,
     ) -> PendingApproval:
         if timeout_s <= 0 or not approvable_policy_ids:
             raise ApprovalUnavailable("approval request is not safely reviewable")
@@ -192,6 +211,7 @@ class InMemoryApprovalStore(ApprovalStore):
             expires_at=created + timedelta(seconds=timeout_s),
             expires_monotonic=now + timeout_s,
             resolution=loop.create_future(),
+            kind=kind,
         )
         async with self._lock:
             if request_id in self._pending:
@@ -225,12 +245,15 @@ class InMemoryApprovalStore(ApprovalStore):
         approver_id: str,
         reason: str,
         grant_ttl_s: int,
+        scope: OverrideScope = OverrideScope.ONCE,
     ) -> ApprovalGrant | None:
         normalized_reason = reason.strip()
         if approved and not normalized_reason:
             raise ApprovalConflict("approval reason is required")
         if grant_ttl_s <= 0:
             raise ApprovalUnavailable("grant lifetime is invalid")
+        if scope == OverrideScope.SESSION and not approved:
+            raise ApprovalConflict("a session scope requires approval")
 
         async with self._lock:
             record = self._pending.get(request_id)
@@ -238,6 +261,8 @@ class InMemoryApprovalStore(ApprovalStore):
                 raise ApprovalNotFound("approval request was not found")
             if record.status != ApprovalStatus.PENDING:
                 raise ApprovalConflict("approval request already has a terminal outcome")
+            if scope == OverrideScope.SESSION and record.kind != ApprovalKind.OVERRIDE:
+                raise ApprovalConflict("session scope is only available for eligible risk overrides")
             now_mono = self._clock()
             if now_mono >= record.expires_monotonic:
                 record.status = ApprovalStatus.EXPIRED
@@ -269,6 +294,7 @@ class InMemoryApprovalStore(ApprovalStore):
                 expires_monotonic=now_mono + grant_ttl_s,
                 approver_id=approver_id,
                 reason_fingerprint=reason_fingerprint,
+                scope=scope,
             )
             record.status = ApprovalStatus.APPROVED
             record.grant_id = grant.grant_id
@@ -302,6 +328,15 @@ class InMemoryApprovalStore(ApprovalStore):
                     grant.status = "REVOKED"
                 return True
             return False
+
+    async def mark_policy_updated(self, request_id: str) -> bool:
+        async with self._lock:
+            record = self._pending.get(request_id)
+            if record is None or record.status != ApprovalStatus.PENDING:
+                return False
+            record.status = ApprovalStatus.POLICY_UPDATED
+            record.resolution.set_result(ApprovalResolution(ApprovalStatus.POLICY_UPDATED))
+            return True
 
     async def consume(
         self,
@@ -353,4 +388,7 @@ def public_pending_view(record: PendingApproval) -> dict[str, Any]:
         "created_at": record.created_at.isoformat(),
         "expires_at": record.expires_at.isoformat(),
         "status": record.status.value,
+        "approval_kind": record.kind.value,
+        "override_options": ["keep_blocked", "approve_once", "approve_session", "update_policy"]
+        if record.kind == ApprovalKind.OVERRIDE else ["keep_blocked", "approve_once"],
     }

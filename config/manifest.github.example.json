@@ -1,0 +1,78 @@
+{
+  "policy_version": "github-read-only-v1",
+  "allowed_roots": [],
+  "allowed_repos": ["OWNER/REPOSITORY"],
+  "approval": {
+    "timeout_s": 300,
+    "grant_ttl_s": 60
+  },
+  "initial_session_integrity": "TRUSTED",
+  "block_external_send_when_session_secret": true,
+  "destinations": {
+    "approved": [],
+    "restricted": []
+  },
+  "sensitivity_rules": [],
+  "secret_detectors": [],
+  "servers": {
+    "github": {
+      "transport": "stdio",
+      "protocol_mode": "legacy",
+      "command": [
+        "docker",
+        "run",
+        "-i",
+        "--rm",
+        "-e",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "-e",
+        "GITHUB_READ_ONLY=1",
+        "-e",
+        "GITHUB_TOOLS=get_file_contents,get_commit,get_latest_release",
+        "ghcr.io/github/github-mcp-server"
+      ],
+      "pass_environment": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+      "tools": {
+        "get_file_contents": {
+          "operation_type": "READ",
+          "impact_scope": "PROJECT",
+          "resource_args": [
+            {"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}
+          ],
+          "auto_allow": true,
+          "returns_untrusted_content": true,
+          "description": "Read a file or directory from an explicitly allowed GitHub repository"
+        },
+        "get_commit": {
+          "operation_type": "READ",
+          "impact_scope": "PROJECT",
+          "resource_args": [
+            {"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}
+          ],
+          "auto_allow": true,
+          "returns_untrusted_content": true,
+          "description": "Read commit metadata from an explicitly allowed GitHub repository"
+        },
+        "get_latest_release": {
+          "operation_type": "READ",
+          "impact_scope": "PROJECT",
+          "resource_args": [
+            {"pointer": "/owner", "kind": "REPO", "secondary_pointer": "/repo"}
+          ],
+          "auto_allow": true,
+          "returns_untrusted_content": true,
+          "description": "Read the latest release from an explicitly allowed GitHub repository"
+        }
+      }
+    }
+  },
+  "authorization": [
+    {"match": {"server": "github", "tool": "get_file_contents"}, "result": "AUTHORIZED"},
+    {"match": {"server": "github", "tool": "get_commit"}, "result": "AUTHORIZED"},
+    {"match": {"server": "github", "tool": "get_latest_release"}, "result": "AUTHORIZED"}
+  ],
+  "allowed_origins": [],
+  "request_size_limit_bytes": 1048576,
+  "session_ttl_s": 28800,
+  "audit_limit": 1000
+}

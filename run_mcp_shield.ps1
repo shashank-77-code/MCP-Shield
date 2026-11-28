@@ -42,22 +42,17 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
     if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed; see the pip output above.' }
 }
 
-$port = $null
-for ($candidatePort = 8765; $candidatePort -le 8775; $candidatePort++) {
-    $healthy = Get-HealthyMcpShield $candidatePort
-    if ($healthy) {
-        $port = $candidatePort
-        Write-Host "MCP Shield is already running at http://127.0.0.1:$port" -ForegroundColor Green
-        Start-Process "http://127.0.0.1:$port"
-        exit 0
-    }
-    if (-not (Test-LocalListener $candidatePort)) {
-        $port = $candidatePort
-        break
-    }
-    Write-Host "Port $candidatePort is occupied by another local process; checking the next port." -ForegroundColor Yellow
+$port = if ([string]::IsNullOrWhiteSpace($env:SHIELD_PORT)) { 8765 } else { [int]$env:SHIELD_PORT }
+if ($port -lt 1 -or $port -gt 65535) { throw 'SHIELD_PORT must be a valid TCP port.' }
+$healthy = Get-HealthyMcpShield $port
+if ($healthy) {
+    Write-Host "MCP Shield is already running at http://127.0.0.1:$port" -ForegroundColor Green
+    Start-Process "http://127.0.0.1:$port"
+    exit 0
 }
-if ($null -eq $port) { throw 'No free local port was found between 8765 and 8775.' }
+if (Test-LocalListener $port) {
+    throw "Port $port is occupied by another process. Stop it or set SHIELD_PORT and configure both Codex and the dashboard to use http://127.0.0.1:$port."
+}
 
 $generatedClientToken = $false
 $generatedApproverToken = $false

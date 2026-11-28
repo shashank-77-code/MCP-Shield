@@ -22,6 +22,11 @@ const eventLabels = {
   APPROVAL_GRANTED: 'Approved once by an operator',
   APPROVAL_REJECTED: 'Rejected by an operator',
   APPROVAL_EXPIRED: 'Approval expired',
+  OVERRIDE_REQUESTED: 'Blocked request awaiting owner risk decision',
+  OVERRIDE_APPROVED: 'Owner-approved risk override',
+  OVERRIDE_DENIED: 'Owner kept the request blocked',
+  OVERRIDE_EXPIRED: 'Risk override expired',
+  POLICY_UPDATED: 'Owner updated future-request policy',
   REVALIDATION: 'Policy re-evaluated after approval',
   FORWARDED: 'Forwarded to downstream MCP server',
   DOWNSTREAM_RESPONSE: 'Downstream response received',
@@ -47,6 +52,11 @@ const nodeFor = event => {
     case 'APPROVAL_GRANTED': return {label: 'APPROVED ONCE', kind: 'review'};
     case 'APPROVAL_REJECTED': return {label: 'REJECTED BY OPERATOR', kind: 'danger'};
     case 'APPROVAL_EXPIRED': return {label: 'APPROVAL EXPIRED', kind: 'danger'};
+    case 'OVERRIDE_REQUESTED': return {label: 'BLOCKED · OWNER DECISION REQUIRED', kind: 'danger'};
+    case 'OVERRIDE_APPROVED': return {label: `OVERRIDE APPROVED · ${event.decision || 'ONCE'}`, kind: 'review'};
+    case 'OVERRIDE_DENIED': return {label: 'OVERRIDE DENIED', kind: 'danger'};
+    case 'OVERRIDE_EXPIRED': return {label: 'OVERRIDE EXPIRED', kind: 'danger'};
+    case 'POLICY_UPDATED': return {label: 'POLICY UPDATED · REVIEW REQUIRED', kind: 'review'};
     case 'REVALIDATION': return {label: `REVALIDATION · ${event.decision || 'UNKNOWN'}`, kind: event.decision === 'ALLOW' ? 'tool' : event.decision === 'REVIEW' ? 'review' : 'danger'};
     case 'FORWARDED': return {label: `FORWARDED · ${event.server_id || 'SERVER'}`, kind: 'tool'};
     case 'DOWNSTREAM_RESPONSE': return {label: `RESPONSE · ${event.downstream_status || 'UNKNOWN'}`, kind: event.downstream_status === 'SUCCESS' ? 'tool' : 'danger'};
@@ -79,6 +89,7 @@ export function latestGatewayTrace(events = []) {
   else if (requestEvents.some(event => event.event_type === 'DOWNSTREAM_RESPONSE')) status = `Downstream ${latest.downstream_status?.toLowerCase() || 'response recorded'}`;
   else if (requestEvents.some(event => event.event_type === 'FORWARDED')) status = 'Forwarded; waiting for downstream result';
   else if (requestEvents.some(event => event.event_type === 'REQUEST_TERMINATED')) status = `Not forwarded · ${latest.forwarding_status.toLowerCase()}`;
+  else if (requestEvents.some(event => event.event_type === 'OVERRIDE_REQUESTED')) status = 'Blocked; waiting for owner risk decision';
   else if (requestEvents.some(event => event.event_type === 'APPROVAL_REQUESTED')) status = 'Waiting for authenticated approval';
   else if (latest.decision) status = `Policy decision · ${latest.decision}`;
 

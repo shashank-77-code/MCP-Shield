@@ -6,6 +6,7 @@
     "timeout_s": 300,
     "grant_ttl_s": 60
   },
+  "developer_overrides": [],
   "initial_session_integrity": "TRUSTED",
   "block_external_send_when_session_secret": false,
   "destinations": {

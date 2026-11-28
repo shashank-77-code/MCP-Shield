@@ -20,6 +20,7 @@ from .gateway_config import (
     ResourceKind,
     Sensitivity,
     ToolManifest,
+    canonicalize_github_path,
     canonicalize_destination,
 )
 from .jcs import fingerprint
@@ -173,6 +174,15 @@ def build_security_context(
             if not present:
                 missing.append(f"required resource argument {mapping.pointer} is missing")
                 continue
+            if mapping.kind == ResourceKind.REPO and mapping.secondary_pointer is not None:
+                second_present, second_value = pointer_get(arguments, mapping.secondary_pointer)
+                if not second_present:
+                    missing.append(f"required repository argument {mapping.secondary_pointer} is missing")
+                    continue
+                if not isinstance(raw_value, str) or not raw_value or not isinstance(second_value, str) or not second_value:
+                    missing.append("repository owner or name argument is malformed")
+                    continue
+                raw_value = f"{raw_value}/{second_value}"
             if not isinstance(raw_value, str) or not raw_value:
                 missing.append(f"resource argument {mapping.pointer} is malformed")
                 continue
@@ -222,6 +232,55 @@ def build_security_context(
             targets.append(target)
             current_sensitivity.append(sensitivity)
             referenced_values.add(normalized)
+
+    # A repository allowlist establishes the outer boundary. Workspace rules add
+    # the narrower path boundary used by GitHub tools. This is evaluated inside
+    # the gateway for every request, never inferred from the browser selection.
+    if manifest.github_workspaces and discovered is not None and getattr(discovered, "server_id", None) == "github":
+        owner = arguments.get("owner")
+        repository = arguments.get("repo")
+        normalized_repo = normalize_repo(f"{owner}/{repository}") if isinstance(owner, str) and isinstance(repository, str) else None
+        workspace = next((item for item in manifest.github_workspaces if item.repository == normalized_repo), None)
+        if workspace is None:
+            boundary_ok = False
+            missing.append("GitHub repository does not have an active workspace policy")
+        elif operation == OperationType.READ and workspace.permissions.read != "allow":
+            boundary_ok = False
+            missing.append("GitHub workspace does not permit read access")
+        elif operation == OperationType.WRITE and workspace.permissions.edit != "approval":
+            boundary_ok = False
+            missing.append("GitHub workspace does not permit edits")
+        elif operation in {OperationType.DELETE, OperationType.PERMISSION_MODIFY}:
+            boundary_ok = False
+            missing.append("GitHub workspace denies deletes and permission changes")
+        elif operation not in {OperationType.READ, OperationType.WRITE}:
+            boundary_ok = False
+            missing.append("GitHub workspace does not permit this operation type")
+        else:
+            has_path, raw_path = pointer_get(arguments, "/path")
+            if not has_path:
+                for pointer in ("/file_path", "/path_with_namespace", "/filename"):
+                    has_path, raw_path = pointer_get(arguments, pointer)
+                    if has_path:
+                        break
+            if workspace.paths:
+                if not has_path or not isinstance(raw_path, str):
+                    boundary_ok = False
+                    missing.append("GitHub tool lacks a path for this folder-restricted workspace")
+                else:
+                    try:
+                        requested_path = canonicalize_github_path(raw_path)
+                        # A selected folder authorizes itself and descendants only;
+                        # string-prefix matching would incorrectly admit app-secret.
+                        allowed_path = any(
+                            requested_path == selected or requested_path.startswith(selected + "/")
+                            for selected in workspace.paths
+                        )
+                    except ValueError:
+                        allowed_path = False
+                    if not allowed_path:
+                        boundary_ok = False
+                        missing.append("GitHub path is outside the active workspace allowlist")
 
     destination_trust = DestinationTrust.NOT_APPLICABLE
     destination_redirect_safe = True

@@ -15,6 +15,18 @@
         <div class="nav-status"><span class="pulse" id="gateway-pulse"></span> <span id="gateway-status">CHECKING GATEWAY</span></div>
         <button class="ghost" id="reset">Reset demo data</button>
       </nav>
+      <nav class="product-nav" aria-label="Product navigation">
+        <a href="#top">Overview</a><a href="#integrations">Integrations</a><a href="#workspaces">Workspaces</a><a href="#policies">Access Policies</a><a href="#console">Approvals</a><a href="#audit">Audit Explorer</a><a href="#settings">Settings</a>
+      </nav>
+
+      <section class="workspace-section" id="integrations">
+        <div class="section-head"><div><p class="eyebrow">GitHub onboarding</p><h2>Connect work.<br /><em>Keep control.</em></h2></div><p>GitHub is accessed only through the configured MCP downstream server. Credentials are never returned to this page.</p></div>
+        <div class="workspace-grid">
+          <article class="panel workspace-card"><div class="panel-head"><span>GITHUB INTEGRATION</span><span id="github-connection-badge" class="badge status">CHECKING</span></div><div class="workspace-body"><h3 id="github-account">No account identity available</h3><p id="github-connection-detail">Checking the existing GitHub MCP connection.</p><p class="hint">OAuth/GitHub App is the preferred production onboarding route. This deployment uses the existing fine-grained PAT downstream integration when configured.</p><button id="refresh-github" class="secondary" type="button">Refresh connection</button></div></article>
+          <article class="panel workspace-card" id="workspaces"><div class="panel-head"><span>WORKSPACES</span><span id="workspace-count">0 ACTIVE</span></div><div class="workspace-body"><div id="workspace-list" class="workspace-list"><p class="hint">No active GitHub workspaces.</p></div></div></article>
+        </div>
+        <article class="panel workspace-builder"><div class="panel-head"><span>WORKSPACE PERMISSION BUILDER</span><span>APPROVER AUTH REQUIRED</span></div><div class="workspace-body"><div class="workspace-form"><label>Repository <input id="workspace-repository" autocomplete="off" placeholder="owner/repository" /></label><label>Folder or file paths <input id="workspace-paths" autocomplete="off" placeholder="app/, tests/, docs/ (comma separated; empty = entire repo)" /></label><label>Read <select id="workspace-read"><option value="allow">Allow</option><option value="deny">Deny</option></select></label><label>Create <select id="workspace-create"><option value="deny">Deny</option><option value="approval">Approval required</option></select></label><label>Edit <select id="workspace-edit"><option value="deny">Deny</option><option value="approval">Approval required</option></select></label></div><p class="hint">Delete, repository settings, and permission changes remain denied by Shield and cannot be enabled here.</p><button id="activate-workspace" class="primary" type="button">Activate protected workspace</button><p id="workspace-status" class="hint" role="status"></p></div></article>
+      </section>
 
       <section class="hero" id="top">
         <div class="hero-copy">
@@ -51,12 +63,12 @@
         </div>
       </section>
 
-      <section class="graph-section">
+      <section class="graph-section" id="audit">
         <div class="section-head"><div><p class="eyebrow">02 / latest gateway request</p><h2>Trace the call.<br /><em>See its actual path.</em></h2></div><p>This trace is assembled from the latest real request’s audit events, including whether Shield forwarded it and whether the downstream server responded.</p></div>
         <article class="graph-panel"><div class="legend"><span><i class="l-client"></i>Request</span><span><i class="l-tool"></i>Forwarded</span><span><i class="l-review"></i>Review</span><span><i class="l-danger"></i>Blocked / error</span></div><div class="attack-graph"><svg id="session-edges" viewBox="0 0 900 360" preserveAspectRatio="none"></svg><div id="session-nodes"></div><div id="graph-empty" class="graph-empty">No real gateway requests yet. Connect an MCP client and call a Shield tool.</div></div><div class="graph-note"><span id="graph-scope">LATEST REQUEST</span><b id="graph-risk">No activity</b><p id="graph-detail">The trace will reflect actual gateway audit events.</p></div></article>
       </section>
 
-      <section class="how"><p class="eyebrow">03 / the security sandwich</p><div class="how-grid"><article><span>01</span><h3>Observe</h3><p>Normalize every MCP call and inspect inputs for sensitive data or adversarial instructions.</p></article><article><span>02</span><h3>Reason</h3><p>Carry taint through the session, then evaluate clear, versioned policies.</p></article><article><span>03</span><h3>Intervene</h3><p>Allow safe work, pause uncertain impact, and block dangerous egress.</p></article></div></section>
+      <section class="how"><p class="eyebrow">03 / the security sandwich</p><div class="how-grid"><article><span>01</span><h3>Observe</h3><p>Normalize every MCP call and inspect inputs for sensitive data or adversarial instructions.</p></article><article id="policies"><span>02</span><h3>Access policies</h3><p>Repository and canonical folder boundaries are enforced inside the gateway, not in this browser.</p></article><article id="settings"><span>03</span><h3>Settings</h3><p>Gateway credentials and downstream transport remain operator-managed.</p></article></div></section>
       <footer><span>MCP SHIELD / LOCAL CONTROL ROOM</span><span>Built for deliberate agents.</span></footer>
     </main>
     <script type="module" src="/assets/app.js"></script>

@@ -183,7 +183,15 @@ def _evaluate_context(context: SecurityContext, config: PolicyConfig) -> PolicyD
     if context.authorization in {Authorization.DENIED, Authorization.NOT_CONFIGURED}:
         add("P-009", f"Static authorization state is {context.authorization.value}.", PolicyOutcome.BLOCK)
     elif context.authorization == Authorization.APPROVAL_REQUIRED:
-        if p007 or context.operation_type == OperationType.WRITE and context.session_integrity == Integrity.UNTRUSTED:
+        if (
+            p007
+            or context.operation_type in {
+                OperationType.WRITE,
+                OperationType.DELETE,
+                OperationType.EXECUTE,
+                OperationType.PERMISSION_MODIFY,
+            }
+        ):
             add("P-009", "Static authorization requires human review for this policy-eligible operation.", PolicyOutcome.REVIEW)
             approvable.add("P-009")
         else:

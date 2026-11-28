@@ -15,7 +15,7 @@ Dashboard:     http://127.0.0.1:8765
 MCP endpoint:  http://127.0.0.1:8765/mcp
 ```
 
-If that port is occupied, the launcher checks through port 8775 and prints the selected URL. The generated tokens are displayed once in the launcher console, are not written to disk, and change on the next launch. Enter the approver token in the dashboard to unlock approval requests. Keep the launcher open while using Shield.
+The launcher uses port 8765 unless `SHIELD_PORT` is set. If the selected port is occupied by another process, it stops so Codex and the dashboard cannot silently connect to different Shield instances. The generated tokens are displayed once in the launcher console, are not written to disk, and change on the next launch. Enter the approver token in the dashboard to unlock approval requests. Keep the launcher open while using Shield.
 
 The example manifest starts with no downstream tools, so only the built-in Shield tools appear. To connect a server, copy `config/manifest.example.json` to `config/manifest.json`, set `SHIELD_MANIFEST` to that file, and add an explicit server/tool policy and authorization rule. Do not expose a downstream tool until its manifest metadata has been reviewed.
 
@@ -54,7 +54,7 @@ codex mcp add mcp_shield --url http://127.0.0.1:8765/mcp --bearer-token-env-var 
 codex mcp list
 ```
 
-Run `codex` from that PowerShell window so its process receives the token. If the launcher selected another port, substitute it. Codex manual forwarding and approval verification must still be performed separately; automated SDK tests do not prove the desktop client is configured.
+Run `codex` from that PowerShell window so its process receives the token. If you intentionally set `SHIELD_PORT`, substitute that same port in both the Codex URL and dashboard URL. Codex manual forwarding and approval verification must still be performed separately; automated SDK tests do not prove the desktop client is configured.
 
 ## What is implemented
 
@@ -74,12 +74,17 @@ Only the `tools` MCP capability is proxied. Resources, prompts, completions, and
 
 - `GET /api/health` — local readiness, downstream server count, and whether approvals are configured; no credentials returned.
 - `GET /api/gateway/events` — redacted gateway audit events and metrics.
+- Eligible `P-004` blocks can be held for an authenticated owner decision: approve the exact request once, grant the exact request shape for the current session, keep it blocked, or persist a rule that makes future matching requests require normal review. Boundary, authentication, schema, authorization, secret-egress, and unknown-tool blocks cannot be overridden.
 - `GET /api/gateway/metrics` — separate gateway outcome counters.
 - `GET /api/gateway/approvals` — authenticated pending approval list; requires an approver bearer token.
 - `POST /api/gateway/approvals/{request_id}` — authenticated `approve` or `reject` with a reason; same-origin checks protect browser actions.
 - `POST /api/demo/run` — run the clearly labelled legacy **DEMO DATA** simulation.
 - `POST /api/session/reset` — reset only the legacy demo session.
 - `/mcp` — authenticated Streamable HTTP MCP endpoint.
+
+## GitHub MCP Server
+
+The official GitHub MCP Server can be configured as a local STDIO downstream. See [GitHub MCP setup](docs/github-mcp-setup.md) and merge [manifest.github.example.json](config/manifest.github.example.json) into the active manifest without replacing existing filesystem settings. The initial example exposes only repository reads, enforces `allowed_repos`, and starts the upstream server in read-only mode. GitHub must be configured as a downstream of Shield; do not connect Codex directly to GitHub.
 
 ## Limitations
 

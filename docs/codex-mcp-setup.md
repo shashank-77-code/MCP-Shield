@@ -1,6 +1,6 @@
 # Connect Codex CLI to MCP Shield
 
-Keep MCP Shield running. Its default endpoint is `http://127.0.0.1:8765/mcp`; the Windows launcher may choose another port between 8765 and 8775 when needed.
+Keep MCP Shield running. Its default endpoint is `http://127.0.0.1:8765/mcp`. The launcher deliberately fails if that port is occupied rather than silently moving the dashboard to another port. If you intentionally use another port, set `SHIELD_PORT` and configure both Codex and the dashboard URL to that same port.
 
 The installed Codex CLI help for `codex mcp add` was checked locally. It supports Streamable HTTP via `--url` and bearer authentication via `--bearer-token-env-var`.
 

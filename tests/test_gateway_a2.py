@@ -106,6 +106,10 @@ async def _exercise_asgi_gateway(tmp_path: Path) -> None:
         async with httpx2.AsyncClient(base_url=root, timeout=10) as unauthenticated:
             health = await unauthenticated.get("/api/health")
             assert health.status_code == 200
+            diagnostics = health.json()["diagnostics"]
+            assert diagnostics["process_id"] > 0
+            assert diagnostics["application_instance_id"]
+            assert diagnostics["audit_store_id"]
 
         async with httpx2.AsyncClient(
             base_url=root,
@@ -143,6 +147,23 @@ async def _exercise_asgi_gateway(tmp_path: Path) -> None:
                 assert result.is_error is False
                 assert any(getattr(block, "text", "") == "real downstream fixture result" for block in result.content)
                 assert _counts(tmp_path / "fs-counts.json") == {"read_file": 1}
+
+                async with httpx2.AsyncClient(base_url=root, timeout=10) as dashboard_client:
+                    live_events = await dashboard_client.get("/api/gateway/events")
+                assert live_events.status_code == 200
+                dashboard = live_events.json()
+                assert dashboard["diagnostics"] == diagnostics
+                read_events = [
+                    event for event in dashboard["events"]
+                    if event["tool_name"] == "read_file"
+                ]
+                assert read_events
+                assert all(event["operation_type"] == "READ" for event in read_events)
+                assert all(event["resource_paths"] == ["<allowed-root>/safe.txt"] for event in read_events)
+                assert all(event["client_id"] for event in read_events)
+                assert all(event["audit_store_id"] == diagnostics["audit_store_id"] for event in read_events)
+                assert any(event["execution_status"] == "SUCCEEDED" for event in read_events)
+                assert all(event["duration_ms"] is not None for event in read_events)
 
                 blocked = await client.call_tool("fs__delete_path", {"path": str(tmp_path / "safe.txt"), "shield_session_id": session_id})
                 assert blocked.is_error is True
@@ -236,6 +257,7 @@ async def _exercise_asgi_gateway(tmp_path: Path) -> None:
     assert unavailable["decision"] != "BLOCK"
     assert unavailable["request_id"] not in forwarded
     assert any(event["event_type"] == "DOWNSTREAM_ERROR" and event["downstream_status"] == "ERROR" for event in events)
+    assert any(event["resource_paths"] == ["<outside-allowed-root>"] for event in events)
 
 
 async def gateway_audit_snapshot() -> list[dict[str, object]]:

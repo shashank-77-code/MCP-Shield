@@ -4,13 +4,17 @@ import asyncio
 from dataclasses import replace
 
 import pytest
+from types import SimpleNamespace
 
 from app.approvals import (
+    ApprovalKind,
     ApprovalConflict,
     ApprovalStatus,
     InMemoryApprovalStore,
+    OverrideScope,
     public_pending_view,
 )
+from app.gateway import GatewayRuntime
 
 
 def _create(store: InMemoryApprovalStore, request_id: str = "request-1", timeout_s: int = 20):
@@ -211,3 +215,44 @@ def test_grant_expiry_and_empty_approval_reason_fail_closed() -> None:
         )
 
     asyncio.run(exercise())
+
+
+def test_session_scoped_override_is_explicit_and_review_grants_cannot_expand_scope() -> None:
+    async def exercise() -> None:
+        store = InMemoryApprovalStore()
+        await store.create_pending(
+            request_id="override-1",
+            session_id="session-1",
+            server_id="fs",
+            tool_name="delete_path",
+            arguments_fingerprint="c" * 64,
+            original_arguments={"path": "C:/safe/target.txt"},
+            policy_version="A-test",
+            matched_policy_ids=("P-004",),
+            approvable_policy_ids=frozenset({"P-004"}),
+            redacted_evidence=("P-004",),
+            timeout_s=20,
+            kind=ApprovalKind.OVERRIDE,
+        )
+        grant = await store.decide(
+            "override-1", approved=True, approver_id="ops-1", reason="Owner accepts this exact risk.",
+            grant_ttl_s=10, scope=OverrideScope.SESSION,
+        )
+        assert grant is not None
+        assert grant.scope == OverrideScope.SESSION
+
+        await _create(store, request_id="review-1")
+        with pytest.raises(ApprovalConflict):
+            await store.decide(
+                "review-1", approved=True, approver_id="ops-1", reason="No scope expansion.",
+                grant_ttl_s=10, scope=OverrideScope.SESSION,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_only_p004_blocks_are_override_eligible_and_mixed_blocks_fail_closed() -> None:
+    assert GatewayRuntime._is_overridable_block(SimpleNamespace(matched_policy_ids=("P-004",)))
+    for policy_id in ("P-001", "P-002", "P-003", "P-005", "P-008", "P-009", "P-011", "NO_ALLOW_RULE", "POLICY_ERROR"):
+        assert not GatewayRuntime._is_overridable_block(SimpleNamespace(matched_policy_ids=(policy_id,)))
+    assert not GatewayRuntime._is_overridable_block(SimpleNamespace(matched_policy_ids=("P-004", "P-001")))

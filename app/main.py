@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from .approvals import ApprovalConflict, ApprovalNotFound, ApprovalUnavailable
+from .approvals import OverrideScope
 from .models import Decision, Event, ToolCall, Verdict
 from . import __version__
 from .mcp_server import create_mcp_server, mcp, mcp_app
@@ -23,7 +24,9 @@ from .policy_engine import evaluate
 from .store import store
 from .taint_engine import OUTBOUND, SENSITIVE, UNTRUSTED, inspect_arguments
 from .gateway import configure_runtime, bind_client_principal, reset_client_principal
-from .gateway_audit import gateway_audit
+from .gateway_audit import GatewayAuditEvent, gateway_audit
+from .gateway_audit import APPLICATION_INSTANCE_ID, PROCESS_ID
+from .gateway_config import GitHubWorkspacePolicy, canonicalize_github_path
 
 gateway = configure_runtime(mcp)
 
@@ -340,6 +343,66 @@ app.add_middleware(ShieldBoundaryMiddleware)
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
 
 
+class GatewayMetricsResponse(BaseModel):
+    """Counters calculated from the same retained audit snapshot as the event feed."""
+
+    tool_calls_total: int = 0
+    allow_count: int = 0
+    review_count: int = 0
+    block_count: int = 0
+    executed_count: int = 0
+    rejected_count: int = 0
+    timed_out_count: int = 0
+    cancelled_count: int = 0
+    downstream_error_count: int = 0
+    audit_event_count: int = 0
+
+
+class GatewayDiagnosticsResponse(BaseModel):
+    process_id: int
+    application_instance_id: str
+    audit_store_id: str
+
+
+class GatewayEventsResponse(BaseModel):
+    """Public, redacted live-dashboard response contract."""
+
+    events: list[GatewayAuditEvent] = Field(default_factory=list)
+    metrics: GatewayMetricsResponse
+    diagnostics: GatewayDiagnosticsResponse
+
+
+class WorkspaceActivationCommand(BaseModel):
+    workspaces: list[GitHubWorkspacePolicy] = Field(min_length=1, max_length=100)
+
+
+class GitHubTreeQuery(BaseModel):
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    path: str = ""
+
+    @field_validator("path")
+    @classmethod
+    def canonical_path(cls, value: str) -> str:
+        return canonicalize_github_path(value)
+
+
+def _github_connection_status() -> dict[str, object]:
+    """Return safe connection facts only; credentials never leave process memory."""
+    configured = gateway.manifest is not None and "github" in gateway.manifest.servers
+    exposed = sorted(
+        tool.tool_name for tool in gateway.downstream.tools.values() if tool.server_id == "github"
+    )
+    return {
+        "configured": configured,
+        "connected": configured and "github" in gateway.downstream.clients,
+        "credential_configured": configured and "GITHUB_PERSONAL_ACCESS_TOKEN" in os.environ,
+        "account": None,
+        "exposed_tools": exposed,
+        "repository_discovery_available": "list_repositories" in exposed,
+        "error": None if configured and "github" in gateway.downstream.clients else "GitHub downstream MCP is not connected.",
+    }
+
+
 @app.get("/")
 async def dashboard() -> FileResponse:
     return FileResponse(ROOT / "web" / "index.html")
@@ -355,7 +418,87 @@ async def health() -> dict[str, object]:
         "downstream_server_count": len(gateway.downstream.clients),
         "approvals_enabled": bool(gateway.approver_tokens),
         "audit_event_limit": gateway.manifest.audit_limit if gateway.manifest is not None else 0,
+        "diagnostics": {
+            "process_id": PROCESS_ID,
+            "application_instance_id": APPLICATION_INSTANCE_ID,
+            "audit_store_id": gateway_audit.instance_id,
+        },
     }
+
+
+@app.get("/api/integrations/github")
+async def github_integration_status() -> dict[str, object]:
+    return _github_connection_status()
+
+
+@app.get("/api/integrations/github/repositories")
+async def github_repositories(request: Request) -> dict[str, object]:
+    _approver_id_from_request(request)
+    status = _github_connection_status()
+    if not status["repository_discovery_available"]:
+        raise HTTPException(status_code=501, detail="The configured GitHub MCP server does not expose authenticated repository discovery.")
+    # Capability-aware implementation: never invent a repository list. A future
+    # configured list_repositories tool is invoked only through the existing MCP client.
+    result = await gateway.downstream.call("github", "list_repositories", {})
+    if result.is_error:
+        raise HTTPException(status_code=502, detail="GitHub repository discovery failed.")
+    return {"repositories": [block.text for block in result.content if getattr(block, "type", None) == "text"]}
+
+
+@app.get("/api/integrations/github/tree")
+async def github_tree(request: Request, repository: str, path: str = "") -> dict[str, object]:
+    # This privileged onboarding read remains inside the already-configured
+    # GitHub MCP stdio connection; no browser-to-GitHub request is made.
+    _approver_id_from_request(request)
+    try:
+        query = GitHubTreeQuery(repository=repository, path=path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Repository or path is invalid.") from exc
+    if "github__get_file_contents" not in gateway.downstream.tools:
+        raise HTTPException(status_code=501, detail="The configured GitHub MCP server cannot browse repository contents.")
+    owner, repo = query.repository.split("/", 1)
+    result = await gateway.downstream.call("github", "get_file_contents", {"owner": owner, "repo": repo, "path": query.path})
+    if result.is_error:
+        raise HTTPException(status_code=502, detail="GitHub repository browser request failed.")
+    entries: list[object] = []
+    for block in result.content:
+        resource = getattr(block, "resource", None)
+        text = getattr(resource, "text", None) if resource is not None else getattr(block, "text", None)
+        if not isinstance(text, str):
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        entries.extend(parsed if isinstance(parsed, list) else [parsed])
+    return {"repository": query.repository, "path": query.path, "entries": entries}
+
+
+@app.get("/api/workspaces")
+async def list_workspaces() -> dict[str, object]:
+    manifest = gateway.manifest
+    return {
+        "workspaces": [item.model_dump(mode="json") for item in (manifest.github_workspaces if manifest else [])],
+        "history": gateway.workspace_history(),
+    }
+
+
+@app.post("/api/workspaces/activate")
+async def activate_workspaces(command: WorkspaceActivationCommand, request: Request) -> dict[str, object]:
+    actor_id = _approver_id_from_request(request)
+    try:
+        return await gateway.activate_workspaces(command.workspaces, actor_id=actor_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Workspace policy could not be activated.") from exc
+
+
+@app.post("/api/workspaces/rollback")
+async def rollback_workspaces(request: Request) -> dict[str, object]:
+    actor_id = _approver_id_from_request(request)
+    try:
+        return await gateway.rollback_workspaces(actor_id=actor_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="No prior workspace policy is available for rollback.") from exc
 
 
 @app.get("/api/events")
@@ -369,18 +512,23 @@ async def graph(session_id: str | None = None, run_id: str | None = None) -> dic
     return session_graph(session_id, run_id)
 
 
-@app.get("/api/gateway/events")
-async def gateway_events() -> dict[str, object]:
+@app.get("/api/gateway/events", response_model=GatewayEventsResponse)
+async def gateway_events() -> GatewayEventsResponse:
     events = await gateway_audit.snapshot()
-    return {
-        "events": [event.model_dump(mode="json") for event in events],
-        "metrics": await gateway_audit.metrics(),
-    }
+    return GatewayEventsResponse(
+        events=events,
+        metrics=GatewayMetricsResponse(**gateway_audit.metrics_for(events)),
+        diagnostics=GatewayDiagnosticsResponse(
+            process_id=PROCESS_ID,
+            application_instance_id=APPLICATION_INSTANCE_ID,
+            audit_store_id=gateway_audit.instance_id,
+        ),
+    )
 
 
-@app.get("/api/gateway/metrics")
-async def gateway_metrics() -> dict[str, int]:
-    return await gateway_audit.metrics()
+@app.get("/api/gateway/metrics", response_model=GatewayMetricsResponse)
+async def gateway_metrics() -> GatewayMetricsResponse:
+    return GatewayMetricsResponse(**await gateway_audit.metrics())
 
 
 @app.post("/api/inspect", response_model=Decision)
@@ -397,7 +545,7 @@ async def approval(approval_id: str, approved: bool) -> dict[str, object]:
 
 
 class GatewayApprovalCommand(BaseModel):
-    action: Literal["approve", "reject"]
+    action: Literal["approve", "approve_session", "reject", "update_policy"]
     reason: str = Field(min_length=1, max_length=500)
 
     @field_validator("reason")
@@ -434,11 +582,14 @@ async def gateway_pending_approvals(request: Request) -> dict[str, object]:
 async def resolve_gateway_approval(request_id: str, command: GatewayApprovalCommand, request: Request) -> dict[str, object]:
     approver_id = _approver_id_from_request(request)
     try:
+        if command.action == "update_policy":
+            return await gateway.update_override_policy(request_id, approver_id=approver_id, reason=command.reason)
         return await gateway.decide_approval(
             request_id,
-            approved=command.action == "approve",
+            approved=command.action in {"approve", "approve_session"},
             approver_id=approver_id,
             reason=command.reason,
+            scope=OverrideScope.SESSION if command.action == "approve_session" else OverrideScope.ONCE,
         )
     except ApprovalNotFound:
         raise HTTPException(status_code=404, detail="Approval request was not found.") from None

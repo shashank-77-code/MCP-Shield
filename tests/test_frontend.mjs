@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { requestJson } from '../web/client.mjs';
+import { gatewayDashboardPayload, requestJson } from '../web/client.mjs';
 import { dashboardMetrics } from '../web/metrics.mjs';
 import { gatewayEventSummary, gatewayMetricsView, latestGatewayTrace } from '../web/gateway_view.mjs';
 
@@ -16,6 +16,24 @@ test('frontend converts backend error responses into visible errors', async () =
 test('frontend reports a non-JSON backend error response', async () => {
   const fetchStub = async () => ({ok: false, status: 502, json: async () => { throw new Error('bad json'); }});
   await assert.rejects(requestJson(fetchStub, '/api/demo/run'), /invalid response \(502\)/);
+});
+
+test('frontend reports a 200 gateway response with a non-JSON content type', async () => {
+  const fetchStub = async () => ({
+    ok: true,
+    status: 200,
+    headers: {get: () => 'text/html; charset=utf-8'},
+    json: async () => { throw new Error('must not parse HTML'); },
+  });
+  await assert.rejects(requestJson(fetchStub, '/api/gateway/events'), /invalid response \(200\).*gateway\/events.*expected JSON/);
+});
+
+test('frontend validates the live gateway payload while accepting an empty event list', () => {
+  assert.deepEqual(gatewayDashboardPayload({events: [], metrics: {}, diagnostics: {}}), {
+    events: [], metrics: {}, diagnostics: {},
+  });
+  assert.throws(() => gatewayDashboardPayload({events: {}, metrics: {}}), /invalid events list/);
+  assert.throws(() => gatewayDashboardPayload({events: [], metrics: []}), /invalid metrics/);
 });
 
 test('dashboard keeps audit totals separate from latest-run graph counts', () => {
@@ -99,4 +117,14 @@ test('latest request trace includes only observed events from one request', () =
   assert.equal(trace.edges.length, 2);
   assert.ok(trace.nodes.every(node => node.x >= 0 && node.x <= 100));
   assert.ok(trace.nodes.some(node => node.label === 'REVIEW · P-006'));
+});
+
+test('live dashboard labels a held risk override as blocked and not forwarded', () => {
+  const trace = latestGatewayTrace([
+    {request_id: 'override', timestamp: '2026-11-23T12:00:00Z', event_type: 'REQUEST_RECEIVED', server_id: 'fs', tool_name: 'delete_path'},
+    {request_id: 'override', timestamp: '2026-11-23T12:00:01Z', event_type: 'POLICY_DECISION', decision: 'BLOCK', matched_policy_ids: ['P-004']},
+    {request_id: 'override', timestamp: '2026-11-23T12:00:02Z', event_type: 'OVERRIDE_REQUESTED', forwarding_status: 'HELD'},
+  ]);
+  assert.equal(trace.status, 'Blocked; waiting for owner risk decision');
+  assert.ok(trace.nodes.some(node => node.label === 'BLOCKED · OWNER DECISION REQUIRED'));
 });
