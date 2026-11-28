@@ -3,74 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#07080b" />
-    <title>MCP Shield — Control Room</title>
+    <meta name="description" content="MCP Shield intercepts, evaluates, and enforces every AI agent request before it reaches your resources." />
+    <meta name="theme-color" content="#176B4D" />
+    <title>MCP Shield — AI Agent Security Gateway</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="stylesheet" href="/assets/styles.css" />
   </head>
   <body>
-    <div class="noise"></div>
-    <main>
-      <nav class="topbar">
-        <a class="brand" href="#top"><span class="brand-mark">◈</span><span>MCP <b>SHIELD</b></span></a>
-        <div class="nav-status"><span class="pulse" id="gateway-pulse"></span> <span id="gateway-status">CHECKING GATEWAY</span></div>
-        <button class="ghost" id="reset">Reset demo data</button>
-      </nav>
-      <nav class="product-nav" aria-label="Product navigation">
-        <a href="#top">Overview</a><a href="#integrations">Integrations</a><a href="#workspaces">Workspaces</a><a href="#policies">Access Policies</a><a href="#console">Approvals</a><a href="#audit">Audit Explorer</a><a href="#settings">Settings</a>
-      </nav>
-
-      <section class="workspace-section" id="integrations">
-        <div class="section-head"><div><p class="eyebrow">GitHub onboarding</p><h2>Connect work.<br /><em>Keep control.</em></h2></div><p>GitHub is accessed only through the configured MCP downstream server. Credentials are never returned to this page.</p></div>
-        <div class="workspace-grid">
-          <article class="panel workspace-card"><div class="panel-head"><span>GITHUB INTEGRATION</span><span id="github-connection-badge" class="badge status">CHECKING</span></div><div class="workspace-body"><h3 id="github-account">No account identity available</h3><p id="github-connection-detail">Checking the existing GitHub MCP connection.</p><p class="hint">OAuth/GitHub App is the preferred production onboarding route. This deployment uses the existing fine-grained PAT downstream integration when configured.</p><button id="refresh-github" class="secondary" type="button">Refresh connection</button></div></article>
-          <article class="panel workspace-card" id="workspaces"><div class="panel-head"><span>WORKSPACES</span><span id="workspace-count">0 ACTIVE</span></div><div class="workspace-body"><div id="workspace-list" class="workspace-list"><p class="hint">No active GitHub workspaces.</p></div></div></article>
-        </div>
-        <article class="panel workspace-builder"><div class="panel-head"><span>WORKSPACE PERMISSION BUILDER</span><span>APPROVER AUTH REQUIRED</span></div><div class="workspace-body"><div class="workspace-form"><label>Repository <input id="workspace-repository" autocomplete="off" placeholder="owner/repository" /></label><label>Folder or file paths <input id="workspace-paths" autocomplete="off" placeholder="app/, tests/, docs/ (comma separated; empty = entire repo)" /></label><label>Read <select id="workspace-read"><option value="allow">Allow</option><option value="deny">Deny</option></select></label><label>Create <select id="workspace-create"><option value="deny">Deny</option><option value="approval">Approval required</option></select></label><label>Edit <select id="workspace-edit"><option value="deny">Deny</option><option value="approval">Approval required</option></select></label></div><p class="hint">Delete, repository settings, and permission changes remain denied by Shield and cannot be enabled here.</p><button id="activate-workspace" class="primary" type="button">Activate protected workspace</button><p id="workspace-status" class="hint" role="status"></p></div></article>
-      </section>
-
-      <section class="hero" id="top">
-        <div class="hero-copy">
-          <p class="eyebrow">MCP security gateway <span>v0.1</span></p>
-          <h1>Every tool call.<br /><em>Accounted for.</em></h1>
-          <p class="lede">Live policy decisions, real downstream forwarding, and human approval for requests that need review.</p>
-          <div class="actions"><button class="primary" id="run-demo"><span>▶</span> Run DEMO DATA simulation</button><a href="#console" class="secondary">Inspect live gateway <span>↓</span></a></div>
-          <div class="proof"><span><b id="downstream-count">0</b> downstream servers</span><span><b id="approval-mode">locked</b> approval controls</span><span><b id="event-retention">1,000</b> retained audit events max</span></div>
-        </div>
-        <div class="radar-card">
-          <div class="radar-top"><span>POLICY TRACE</span><span class="tiny-live">● LOCAL</span></div>
-          <div class="radar"><i class="ring r1"></i><i class="ring r2"></i><i class="ring r3"></i><i class="sweep"></i><span class="radar-node n1">client</span><span class="radar-node n2">gate</span><span class="radar-node n3">slack</span><span class="signal"></span></div>
-          <div class="radar-foot"><span>Current session</span><strong id="radar-status">CLEAR</strong></div>
-        </div>
-      </section>
-
-      <section class="kpis" aria-label="Security metrics">
-        <article><span>TOOL CALLS</span><strong id="tool-call-count">0</strong><small>Distinct requests in retained audit events</small></article>
-        <article><span>POLICY VERDICTS</span><strong class="verdicts"><span id="allow-call-count">0</span><span id="review-call-count">0</span><span id="blocked-call-count">0</span></strong><small>ALLOW / REVIEW / BLOCK</small></article>
-        <article><span>EXECUTED</span><strong id="executed-count">0</strong><small>Requests sent downstream</small></article>
-        <article><span>AUDIT EVENTS</span><strong id="event-count">0</strong><small>Retained gateway events</small></article>
-      </section>
-      <section class="metric-strip" aria-label="Request outcomes"><span>REJECTED <b id="rejected-count">0</b></span><span>TIMED OUT <b id="timed-out-count">0</b></span><span>CANCELLED <b id="cancelled-count">0</b></span><span>DOWNSTREAM ERRORS <b id="downstream-error-count">0</b></span></section>
-
-      <section class="console" id="console">
-        <div class="section-head"><div><p class="eyebrow">01 / live gateway audit</p><h2>Security, <em>with receipts.</em></h2></div><p>Events, first policy decisions, forwarding status, and downstream results come from real MCP gateway activity.</p></div>
-        <div class="console-grid">
-          <div id="simulation-result" class="result-banner" role="status" aria-live="polite" hidden></div>
-          <article class="panel event-panel"><div class="panel-head"><span>GATEWAY EVENT FEED</span><span class="connection" id="connection-status"><i></i> CONNECTING</span></div><div id="event-feed" class="feed"><div class="empty"><span>◌</span>Waiting for a gateway request</div></div></article>
-          <article class="panel approval-panel"><div class="panel-head"><span>HUMAN APPROVAL GATE</span><span id="approval-count">LOCKED</span></div>
-            <div class="approval-auth"><label for="approver-token">Approver token</label><div class="approval-auth-row"><input id="approver-token" type="password" autocomplete="off" spellcheck="false" placeholder="Enter local operator token" /><button id="unlock-approvals" type="button">Unlock</button><button id="lock-approvals" type="button" disabled>Lock</button></div><p id="approval-auth-status" role="status" aria-live="polite">Enter an approver token to load pending requests. The token is kept in page memory only.</p></div>
-            <div id="approval-feed" class="approval-feed"><div class="empty">Approvals are locked.</div></div>
-          </article>
-        </div>
-      </section>
-
-      <section class="graph-section" id="audit">
-        <div class="section-head"><div><p class="eyebrow">02 / latest gateway request</p><h2>Trace the call.<br /><em>See its actual path.</em></h2></div><p>This trace is assembled from the latest real request’s audit events, including whether Shield forwarded it and whether the downstream server responded.</p></div>
-        <article class="graph-panel"><div class="legend"><span><i class="l-client"></i>Request</span><span><i class="l-tool"></i>Forwarded</span><span><i class="l-review"></i>Review</span><span><i class="l-danger"></i>Blocked / error</span></div><div class="attack-graph"><svg id="session-edges" viewBox="0 0 900 360" preserveAspectRatio="none"></svg><div id="session-nodes"></div><div id="graph-empty" class="graph-empty">No real gateway requests yet. Connect an MCP client and call a Shield tool.</div></div><div class="graph-note"><span id="graph-scope">LATEST REQUEST</span><b id="graph-risk">No activity</b><p id="graph-detail">The trace will reflect actual gateway audit events.</p></div></article>
-      </section>
-
-      <section class="how"><p class="eyebrow">03 / the security sandwich</p><div class="how-grid"><article><span>01</span><h3>Observe</h3><p>Normalize every MCP call and inspect inputs for sensitive data or adversarial instructions.</p></article><article id="policies"><span>02</span><h3>Access policies</h3><p>Repository and canonical folder boundaries are enforced inside the gateway, not in this browser.</p></article><article id="settings"><span>03</span><h3>Settings</h3><p>Gateway credentials and downstream transport remain operator-managed.</p></article></div></section>
-      <footer><span>MCP SHIELD / LOCAL CONTROL ROOM</span><span>Built for deliberate agents.</span></footer>
-    </main>
+    <div id="app"></div>
     <script type="module" src="/assets/app.js"></script>
   </body>
 </html>
