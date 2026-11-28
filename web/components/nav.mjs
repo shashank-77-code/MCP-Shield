@@ -1,5 +1,5 @@
 /**
- * MCP Shield — Global Navigation Bar
+ * MCP Shield — Floating Translucent Glass Navbar
  */
 import { navigate, currentRoute } from '../app.js';
 
@@ -9,47 +9,49 @@ export function renderNav(container) {
   const isLanding = route === '/' || route === '';
 
   container.innerHTML = `
-    <nav class="nav" role="navigation" aria-label="Primary">
-      <div class="nav__inner">
+    <header class="nav" role="banner">
+      <div class="nav__capsule">
         <a href="#/" class="nav__brand" aria-label="MCP Shield Home">
-          <svg class="nav__logo" width="28" height="28" viewBox="0 0 28 28" fill="none">
-            <path d="M14 2L2 8v12l12 6 12-6V8L14 2z" stroke="currentColor" stroke-width="1.5" fill="none"/>
-            <path d="M14 8L8 11v6l6 3 6-3v-6l-6-3z" fill="currentColor" opacity="0.15"/>
-            <path d="M14 8L8 11v6l6 3 6-3v-6l-6-3z" stroke="currentColor" stroke-width="1.2" fill="none"/>
-            <circle cx="14" cy="14" r="2" fill="currentColor"/>
-          </svg>
-          <span class="nav__wordmark">MCP <strong>Shield</strong></span>
+          <span class="nav__logo-wrap">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2L3 6.5v5.5c0 5.25 3.84 10.15 9 11.5 5.16-1.35 9-6.25 9-11.5V6.5L12 2z" stroke="currentColor" stroke-width="1.8"/>
+              <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="nav__wordmark">MCP <strong>SHIELD</strong></span>
         </a>
 
-        <div class="nav__links">
+        <nav class="nav__links" aria-label="Primary">
+          <a href="#/" class="nav__link ${isLanding ? 'nav__link--active' : ''}">Overview</a>
           ${isLanding ? `
+            <a href="#live-deck" class="nav__link">Live System</a>
             <a href="#architecture" class="nav__link">Architecture</a>
             <a href="#capabilities" class="nav__link">Capabilities</a>
-          ` : ''}
-          ${!isControlRoom ? `
-            <a href="#/control-room" class="nav__link">Control Room</a>
-          ` : ''}
-        </div>
+          ` : `
+            <a href="#/connect" class="nav__link ${route === '/connect' ? 'nav__link--active' : ''}">Connect Codex</a>
+            <a href="#/workspace" class="nav__link ${route === '/workspace' ? 'nav__link--active' : ''}">Workspaces</a>
+            <a href="#/permissions" class="nav__link ${route === '/permissions' ? 'nav__link--active' : ''}">Permissions</a>
+          `}
+          <a href="#/control-room" class="nav__link ${isControlRoom ? 'nav__link--active' : ''}">Control Room</a>
+        </nav>
 
         <div class="nav__actions">
           <div class="nav__status" id="nav-gateway-status">
             <span class="nav__status-dot"></span>
             <span class="nav__status-text">Checking…</span>
           </div>
-          ${isLanding ? `
-            <a href="#/connect" class="nav__cta">Connect Codex</a>
-          ` : ''}
+          <a href="#/${isControlRoom ? 'connect' : 'control-room'}" class="nav__cta">
+            ${isControlRoom ? 'Connect Agent' : 'Launch Control Room'} →
+          </a>
         </div>
       </div>
-    </nav>
+    </header>
   `;
 
-  // Bind link clicks for SPA navigation
   container.querySelectorAll('a[href^="#/"]').forEach(link => {
     link.addEventListener('click', (e) => {
       e.preventDefault();
-      const path = link.getAttribute('href').slice(1);
-      navigate(path);
+      navigate(link.getAttribute('href').slice(1));
     });
   });
 }
@@ -62,6 +64,6 @@ export function updateNavStatus(status) {
   dot.classList.toggle('nav__status-dot--online', status.ready);
   dot.classList.toggle('nav__status-dot--offline', !status.ready);
   text.textContent = status.ready
-    ? `Gateway Ready · ${status.downstreamCount} downstream`
-    : 'Gateway Unavailable';
+    ? `READY · ${status.downstreamCount} SERVER${status.downstreamCount === 1 ? '' : 'S'}`
+    : 'OFFLINE';
 }
